@@ -142,8 +142,11 @@ function rankGames(games: Game[]): string[] {
 }
 
 function main(): void {
-  const inDir = '/input';
-  const outDir = '/output';
+  // Under --driver docker /input and /output are mounted at the root;
+  // under --driver process (and on the dev server) the harness passes
+  // them through these environment variables instead.
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const files = fs.readdirSync(inDir).filter((f) => f.endsWith('.in'));
   files.sort();
   for (const f of files) {

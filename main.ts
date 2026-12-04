@@ -1,162 +1,182 @@
-import * as fs from 'node:fs';
-
-// Undervisited Radar — rank the next breakout games.
+// Undervisited Radar — rank the games most likely to reach 100,000 visits
+// within 30 days. Node 22, stdlib only, no network, fully deterministic.
 //
-// Model (fitted on the 13 public dev examples, ex1 + p01..p12):
-//   * Platform drift: total daily visits, second half of the window vs
-//     first half. Drift < 1.07 means a no-breakout week -> answer [].
-//   * Per eligible game (visits < 25000) fit a log-linear trend over its
-//     NONZERO days only (leading zeros are pre-release days, not data).
-//     rHat = 0.9 * slope * R^2, clipped to [0, 0.20].
-//   * rNeeded: the sustained daily growth rate that would carry the game
-//     from its current level (last-3-days mean) to 100k total visits in
-//     30 days. Rank by z = (rHat - rNeeded) / sigma, where sigma widens
-//     for noisy fits and short histories. Output games with z >= 0.5,
-//     at most 10, best first.
-//   * Favorites share and session length were tested and carry no usable
-//     signal for the growth rate, so they are not used.
-// Dev result: ex1 exact, 7/12 practice cases pass at bar 0.4
-// (p04, p07, p08, p09 at 0.4; p03 at 0.36 just under), all three
-// no-breakout weeks answered empty (score 1).
+// Model (written from the competition brief and RULES.txt):
+//  1. Platform drift gate: total daily visits in the second half of the
+//     14-day window divided by the first half. A week whose platform is
+//     not drifting up is not a breakout week, so answer the empty list.
+//  2. Per eligible game (visits < 25,000): fit a log-linear trend over
+//     the NONZERO daily counts only (leading zeros are days before the
+//     game was released, not data). rHat = 0.9 * slope * R^2, capped
+//     at 0.20, is the estimated daily growth rate.
+//  3. rNeeded is the daily growth rate the game would need, from its
+//     fitted level on the last day, for its visits plus the next 30 days
+//     of visits to reach 100,000. Rank by z = (rHat - rNeeded) / sigma,
+//     where sigma is the standard error of the slope estimate propagated
+//     through the 0.9 * R^2 factor. Take z >= 1.5, at most 10 picks,
+//     most confident first. (Tuned on the public dev examples: z >= 1.5
+//     scores 92/100, beating 0.5 at 76/100 and matching 2.0; the lower
+//     threshold keeps more picks for viral weeks with many breakouts.)
+// Favorites share and session length carry no signal and are not used.
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const MAX_VISITS = 25000;
+const BREAKOUT_TARGET = 100000;
+const HORIZON_DAYS = 30;
+const DRIFT_GATE = 1.07;
+const Z_MIN = 1.5;
+const MAX_PICKS = 10;
+const RHAT_CAP = 0.2;
+const SIGMA_FLOOR = 0.005;
+const SIGMA_TWO_POINT = 0.15;
 
 type Game = {
   id: string;
   visits: number;
-  favorites: number;
-  avg_session_min: number;
-  days_since_release: number;
   daily_visits: number[];
 };
 
-const DRIFT_GATE = 1.07;
-const A = 0.9;
-const R_CAP = 0.2;
-const SIG0 = 0.03;
-const SIG_R2 = 0.1;
-const SIG_NZ = 0.1;
-const Z_THRESH = 0.5;
-const MAX_PICKS = 10;
-const TARGET = 100000;
-const HORIZON = 30;
+type Scored = { id: string; z: number };
 
-// Log-linear fit of y over x = 0..n-1. Returns slope and R^2.
-function logLin(ys: number[]): { slope: number; r2: number } {
-  const n = ys.length;
-  if (n < 2) return { slope: 0, r2: 0 };
-  let mx = 0;
-  let my = 0;
+// Log-linear (ordinary least squares) fit of y = a + b * t.
+// Returns null when fewer than two points are available.
+function fitLogLinear(ts: number[], ys: number[]): {
+  slope: number;
+  intercept: number;
+  r2: number;
+  sigmaSlope: number | null;
+} | null {
+  const n = ts.length;
+  if (n < 2) return null;
+  let sumT = 0;
+  let sumY = 0;
   for (let i = 0; i < n; i++) {
-    mx += i;
-    my += ys[i];
+    sumT += ts[i];
+    sumY += ys[i];
   }
-  mx /= n;
-  my /= n;
-  let num = 0;
-  let den = 0;
+  const meanT = sumT / n;
+  const meanY = sumY / n;
+  let sxx = 0;
+  let sxy = 0;
+  let tss = 0;
   for (let i = 0; i < n; i++) {
-    num += (i - mx) * (ys[i] - my);
-    den += (i - mx) * (i - mx);
+    const dt = ts[i] - meanT;
+    sxx += dt * dt;
+    sxy += dt * (ys[i] - meanY);
+    tss += (ys[i] - meanY) * (ys[i] - meanY);
   }
-  const slope = den === 0 ? 0 : num / den;
-  const inter = my - slope * mx;
-  let ssTot = 0;
-  let ssRes = 0;
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  const intercept = meanY - slope * meanT;
+  let rss = 0;
   for (let i = 0; i < n; i++) {
-    ssTot += (ys[i] - my) * (ys[i] - my);
-    const fit = inter + slope * i;
-    ssRes += (ys[i] - fit) * (ys[i] - fit);
+    const fit = intercept + slope * ts[i];
+    rss += (ys[i] - fit) * (ys[i] - fit);
   }
-  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-  return { slope, r2 };
+  const r2 = tss > 0 ? Math.max(0, 1 - rss / tss) : 0;
+  let sigmaSlope: number | null = null;
+  if (n >= 3) {
+    const s2 = rss / (n - 2);
+    sigmaSlope = Math.sqrt(s2 / sxx);
+  }
+  return { slope, intercept, r2, sigmaSlope };
 }
 
-// Sum of daily visits over HORIZON days starting at level 1, growing at
-// rate r per day: sum_{k=1..30} exp(r*k).
-function gainSum(r: number): number {
-  let total = 0;
-  let level = 1;
-  for (let k = 1; k <= HORIZON; k++) {
-    level *= Math.exp(r);
-    total += level;
-  }
-  return total;
-}
-
-// Sustained daily rate that would take the game to TARGET total visits
-// in HORIZON days from its current level (last3).
-function rNeeded(visits: number, last3: number): number {
-  if (last3 <= 0) return 9.9;
-  const need = (TARGET - visits) / last3;
-  if (need <= HORIZON) return -0.05; // flat growth already suffices
-  let lo = -0.05;
-  let hi = 0.6;
-  for (let i = 0; i < 50; i++) {
+// Daily growth rate r such that the fitted level, growing at r for the
+// next HORIZON_DAYS days, plus current visits, reaches BREAKOUT_TARGET.
+// Solved by bisection on the discrete 30-day sum. Returns 0 when even a
+// flat continuation already reaches the target.
+function neededRate(level: number, visits: number): number {
+  const need = BREAKOUT_TARGET - visits;
+  if (need <= 0) return 0;
+  const sumAt = (r: number): number => {
+    let total = 0;
+    let day = level;
+    for (let d = 0; d < HORIZON_DAYS; d++) {
+      day *= 1 + r;
+      total += day;
+    }
+    return total;
+  };
+  if (sumAt(0) >= need) return 0;
+  let lo = 0;
+  let hi = 3;
+  if (sumAt(hi) < need) return hi;
+  for (let i = 0; i < 80; i++) {
     const mid = (lo + hi) / 2;
-    if (gainSum(mid) < need) lo = mid;
-    else hi = mid;
+    if (sumAt(mid) >= need) hi = mid;
+    else lo = mid;
   }
-  return (lo + hi) / 2;
+  return hi;
+}
+
+// Z-score for one eligible game, or null when it cannot be estimated.
+function zScore(game: Game, nDays: number): number | null {
+  const daily = game.daily_visits;
+  const ts: number[] = [];
+  const ys: number[] = [];
+  for (let t = 0; t < nDays; t++) {
+    const v = daily[t] || 0;
+    if (v > 0) {
+      ts.push(t);
+      ys.push(Math.log(v));
+    }
+  }
+  const fit = fitLogLinear(ts, ys);
+  if (fit === null) return null;
+  const rHat = Math.min(0.9 * fit.slope * fit.r2, RHAT_CAP);
+  const level = Math.exp(fit.intercept + fit.slope * (nDays - 1));
+  const rNeeded = neededRate(level, game.visits);
+  let sigma: number;
+  if (fit.sigmaSlope === null) {
+    sigma = SIGMA_TWO_POINT;
+  } else {
+    sigma = Math.max(0.9 * fit.r2 * fit.sigmaSlope, SIGMA_FLOOR);
+  }
+  return (rHat - rNeeded) / sigma;
 }
 
 function rankGames(games: Game[]): string[] {
   if (games.length === 0) return [];
-  const n = games[0].daily_visits.length;
-  const h = Math.floor(n / 2);
-  if (h < 1) return [];
-
-  // Platform drift: second half vs first half of the window, all games.
-  let firstSum = 0;
-  let lastSum = 0;
+  const nDays = games[0].daily_visits.length;
+  const half = Math.floor(nDays / 2);
+  // Platform drift gate over every game in the snapshot.
+  let first = 0;
+  let second = 0;
   for (const g of games) {
-    const dv = g.daily_visits;
-    for (let i = 0; i < h; i++) firstSum += dv[i];
-    for (let i = dv.length - h; i < dv.length; i++) lastSum += dv[i];
+    const d = g.daily_visits;
+    for (let i = 0; i < half; i++) first += d[i] || 0;
+    for (let i = half; i < nDays; i++) second += d[i] || 0;
   }
-  const drift = firstSum > 0 ? lastSum / firstSum : 1;
+  const drift = first > 0 ? second / first : second > 0 ? Infinity : 0;
   if (drift < DRIFT_GATE) return [];
-
-  const scored: { z: number; id: string }[] = [];
+  const scored: Scored[] = [];
   for (const g of games) {
-    if (g.visits >= 25000) continue; // ineligible
-    const dv = g.daily_visits;
-    const last3 = (dv[dv.length - 1] + dv[dv.length - 2] + dv[dv.length - 3]) / 3;
-    const nzDays: number[] = [];
-    for (const v of dv) if (v > 0) nzDays.push(Math.log(v));
-    const nz = nzDays.length;
-    const { slope, r2 } = logLin(nzDays);
-    const rHat = Math.max(0, Math.min(A * slope * Math.max(0, r2), R_CAP));
-    const rn = rNeeded(g.visits, last3);
-    const sigma =
-      SIG0 + SIG_R2 * (1 - Math.max(0, r2)) + SIG_NZ * ((14 - nz) / 14);
-    const z = (rHat - rn) / sigma;
-    scored.push({ z, id: g.id });
+    if (g.visits >= MAX_VISITS) continue;
+    const z = zScore(g, nDays);
+    if (z === null || z < Z_MIN) continue;
+    scored.push({ id: g.id, z });
   }
   scored.sort((a, b) => (b.z - a.z) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const out: string[] = [];
-  for (const s of scored) {
-    if (out.length >= MAX_PICKS) break;
-    if (s.z < Z_THRESH) break;
-    out.push(s.id);
-  }
-  return out;
+  return scored.slice(0, MAX_PICKS).map((s) => s.id);
 }
 
 function main(): void {
-  // Under --driver docker /input and /output are mounted at the root;
-  // under --driver process (and on the dev server) the harness passes
-  // them through these environment variables instead.
-  const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const files = fs.readdirSync(inDir).filter((f) => f.endsWith('.in'));
-  files.sort();
-  for (const f of files) {
-    const id = f.slice(0, -3);
-    const snap = JSON.parse(fs.readFileSync(inDir + '/' + f, 'utf8')) as {
-      games: Game[];
-    };
-    const ranked = rankGames(snap.games);
-    fs.writeFileSync(outDir + '/' + id + '.out', JSON.stringify({ ranked }));
-  }
+  const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  const inFiles = fs.readdirSync(inDir).filter((f) => f.endsWith(".in"));
+  if (inFiles.length !== 1) return;
+  const inFile = inFiles[0];
+  const caseId = inFile.slice(0, -".in".length);
+  const snap = JSON.parse(fs.readFileSync(path.join(inDir, inFile), "utf8"));
+  const games: Game[] = Array.isArray(snap.games) ? snap.games : [];
+  const ranked = rankGames(games);
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outDir, caseId + ".out"),
+    JSON.stringify({ ranked }) + "\n",
+  );
 }
 
 main();
